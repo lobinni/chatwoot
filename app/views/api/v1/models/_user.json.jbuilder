@@ -1,4 +1,10 @@
-json.access_token resource.access_token.token
+if local_assigns[:include_access_tokens]
+  # Withhold the full-scope token from callers who authenticated with a
+  # read-only token — otherwise GET /api/v1/profile would let a read-only
+  # holder lift the full token and bypass the scope gate entirely.
+  json.access_token resource.access_token&.token unless @access_token&.scope == 'read_only'
+  json.read_only_access_token resource.read_only_access_token&.token
+end
 json.account_id resource.active_account_user&.account_id
 json.available_name resource.available_name
 json.avatar_url resource.avatar_url
@@ -11,7 +17,10 @@ json.id resource.id
 json.inviter_id resource.active_account_user&.inviter_id
 json.name resource.name
 json.provider resource.provider
-json.pubsub_token resource.pubsub_token
+# Withhold the pubsub token from read-only token holders — it authenticates
+# RoomChannel without any API-token scope check, letting a caller write presence
+# and stream live account events (a write the read-only scope must not grant).
+json.pubsub_token resource.pubsub_token unless @access_token&.scope == 'read_only'
 json.custom_attributes resource.custom_attributes if resource.custom_attributes.present?
 json.role resource.active_account_user&.role
 json.ui_settings resource.ui_settings
