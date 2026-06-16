@@ -28,6 +28,8 @@ class Enterprise::Billing::HandleStripeEventService
 
     # skipping self hosted plan events
     return if plan.blank? || account.blank?
+    # SwitchCurrencyService writes the final state itself — ignore its interim webhook events.
+    return if currency_switch_cancellation?
 
     previous_usage = capture_previous_usage
     update_account_attributes(subscription, plan)
@@ -65,7 +67,8 @@ class Enterprise::Billing::HandleStripeEventService
         'subscription_status' => subscription['status'],
         'subscription_ends_on' => subscription_ends_on(subscription),
         'billing_currency' => billing_currency_for(subscription, plan)
-      )
+        # Reconciling from Stripe is the final word on a currency switch — drop any in-flight marker.
+      ).except(Enterprise::Billing::SwitchCurrencyService::PENDING_CURRENCY_KEY)
     )
   end
 
@@ -77,9 +80,15 @@ class Enterprise::Billing::HandleStripeEventService
     inferred_currency || account.billing_currency
   end
 
+  def currency_switch_cancellation?
+    subscription['metadata'][Enterprise::Billing::SwitchCurrencyService::SWITCH_METADATA_KEY] == 'true'
+  end
+
   def process_subscription_deleted
     # skipping self hosted plan events
     return if account.blank?
+    # A currency switch handles its own re-subscription; skip to avoid a stray default-plan sub.
+    return if currency_switch_cancellation?
 
     previous_monthly_credits = current_plan_credits[:responses]
     return unless Enterprise::Billing::CreateStripeCustomerService.new(account: account).perform

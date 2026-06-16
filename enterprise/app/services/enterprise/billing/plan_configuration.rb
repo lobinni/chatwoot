@@ -36,6 +36,10 @@ module Enterprise::Billing::PlanConfiguration
     price_ids_by_currency(plan).values.flatten.compact.include?(price_id)
   end
 
+  def default_plan?(plan)
+    plan.present? && plan['name'] == default_plan&.dig('name')
+  end
+
   # [plan, currency] for a price id, else [nil, nil].
   def find_plan_by_price_id(price_id)
     plans.each do |plan|

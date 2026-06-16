@@ -21,6 +21,12 @@ module Enterprise::Billing::Currencies
     'brl' => 'pt-BR'
   }.freeze
 
+  # Payment method types locked to one currency; types not listed (e.g. card) bill in any currency.
+  CURRENCY_LOCKED_PAYMENT_METHOD_TYPES = {
+    'pix' => 'brl',
+    'boleto' => 'brl'
+  }.freeze
+
   module_function
 
   # Master switch for the whole multi-currency feature; off => everyone is billed in USD.
@@ -45,11 +51,22 @@ module Enterprise::Billing::Currencies
     LOCALE_DEFAULTS.fetch(locale.to_s, DEFAULT)
   end
 
+  # Master switch for multi-currency billing; read raw so a super-admin toggle isn't cache-stale.
+  def multi_currency_supported?
+    ActiveModel::Type::Boolean.new.cast(InstallationConfig.find_by(name: 'MULTIPLE_CURRENCY_SUPPORTED')&.value)
+  end
+
   def country_for(code)
     COUNTRY_BY_CURRENCY[to_supported(code)]
   end
 
   def preferred_locale_for(code)
     PREFERRED_LOCALE_BY_CURRENCY[to_supported(code)]
+  end
+
+  # Can a payment method of this Stripe type bill the given currency?
+  def payment_method_supports?(payment_method_type, code)
+    locked_currency = CURRENCY_LOCKED_PAYMENT_METHOD_TYPES[payment_method_type.to_s]
+    locked_currency.nil? || locked_currency == to_supported(code)
   end
 end

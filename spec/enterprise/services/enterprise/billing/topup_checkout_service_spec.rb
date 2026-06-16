@@ -30,6 +30,7 @@ describe Enterprise::Billing::TopupCheckoutService do
     )
 
     allow(Stripe::Customer).to receive(:retrieve).and_return(stripe_customer)
+    allow(Stripe::PaymentMethod).to receive(:list).and_return(Struct.new(:data).new([Struct.new(:id, :type).new('pm_test', 'card')]))
     allow(Stripe::Invoice).to receive(:create).and_return(stripe_invoice)
     allow(Stripe::InvoiceItem).to receive(:create)
     allow(Stripe::Invoice).to receive(:finalize_invoice)
@@ -51,6 +52,15 @@ describe Enterprise::Billing::TopupCheckoutService do
       service.create_checkout_session(credits: 1000)
 
       expect(account.reload.limits['captain_responses']).to eq(1500)
+    end
+
+    it 'charges via a legacy default source when there is no invoice default or payment method' do
+      allow(Stripe::Customer).to receive(:retrieve).and_return(
+        Struct.new(:invoice_settings, :default_source).new(Struct.new(:default_payment_method).new(nil), 'card_legacy')
+      )
+      allow(Stripe::PaymentMethod).to receive(:list).and_return(Struct.new(:data).new([]))
+
+      expect(service.create_checkout_session(credits: 1000)[:credits]).to eq(1000)
     end
 
     it 'raises error for invalid credits' do
