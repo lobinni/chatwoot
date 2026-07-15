@@ -6,14 +6,17 @@ import { useOperators } from 'dashboard/components-next/filter/operators';
 import ConditionRow from 'dashboard/components-next/filter/ConditionRow.vue';
 import AutomationActionInput from 'dashboard/components/widgets/AutomationActionInput.vue';
 import NextButton from 'dashboard/components-next/button/Button.vue';
+import ToggleSwitch from 'dashboard/components-next/switch/Switch.vue';
 import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
 import {
   generateAutomationPayload,
   getAttributes,
+  getDefaultConditions,
   getFileName,
   showActionInput,
 } from 'dashboard/helper/automationHelper';
 import { validateAutomation } from 'dashboard/helper/validations';
+import { FEATURE_FLAGS } from 'dashboard/featureFlags';
 import { AUTOMATION_RULE_EVENTS, AUTOMATION_ACTION_TYPES } from './constants';
 
 const props = defineProps({
@@ -71,6 +74,16 @@ const INPUT_TYPE_MAP = {
   date: 'date',
 };
 
+const DELAY_UNITS = [
+  { key: 'MINUTES', factor: 1 },
+  { key: 'HOURS', factor: 60 },
+  { key: 'DAYS', factor: 1440 },
+];
+const MIN_DELAY_MINUTES = 10;
+const MAX_DELAY_MINUTES = 43200; // 30 days
+// Conversation-level delayed rules can filter on status plus immutable attributes (inbox).
+const DELAYED_CONVERSATION_ATTRS = ['status', 'inbox_id'];
+
 const { t } = useI18n();
 const { isCloudFeatureEnabled } = useAccount();
 const { operators } = useOperators();
@@ -78,6 +91,7 @@ const { operators } = useOperators();
 const dialogRef = ref(null);
 const conditionsRef = useTemplateRef('conditionsRef');
 const errors = ref({});
+const isDelayed = ref(false);
 
 const isEditMode = computed(() => props.mode === 'edit');
 
@@ -115,7 +129,13 @@ const filterTypes = computed(() => {
   const event = eventName.value;
   if (!event || !props.automationTypes[event]) return [];
 
-  const attributes = getTranslatedAttributes(props.automationTypes, event);
+  let attributes = getTranslatedAttributes(props.automationTypes, event);
+  // A delayed conversation-level rule can filter only on status and immutable attributes (inbox).
+  if (isDelayed.value && event !== 'message_created') {
+    attributes = attributes.filter(attr =>
+      DELAYED_CONVERSATION_ATTRS.includes(attr.key)
+    );
+  }
 
   return attributes.map(attr => {
     if (attr.disabled) {
@@ -125,7 +145,11 @@ const filterTypes = computed(() => {
     const mappedInputType = INPUT_TYPE_MAP[attr.inputType] || 'plainText';
     const options = props.getConditionDropdownValues(attr.key) || [];
 
-    const filterOperators = (attr.filterOperators || []).map(op => {
+    // attribute_changed can't be re-evaluated at fire time, so hide it for delayed rules.
+    const availableOperators = (attr.filterOperators || []).filter(
+      op => !isDelayed.value || op.value !== 'attribute_changed'
+    );
+    const filterOperators = availableOperators.map(op => {
       const enriched = operators.value[op.value];
       if (enriched) return enriched;
       return {
@@ -184,6 +208,86 @@ const hasActionErrors = computed(() =>
   Object.keys(errors.value).some(key => key.startsWith('action_'))
 );
 
+const allowsDelayedExecution = computed(() =>
+  isCloudFeatureEnabled(FEATURE_FLAGS.DELAYED_AUTOMATIONS)
+);
+
+// Mirrors the backend's execution_delay validations so we never offer an unsupported delay.
+const delayRestrictionReason = computed(() => {
+  const conditions = automation.value?.conditions || [];
+  if (
+    conditions.some(
+      condition => condition.filter_operator === 'attribute_changed'
+    )
+  ) {
+    return 'ATTRIBUTE_CHANGED';
+  }
+  if (
+    eventName.value !== 'message_created' &&
+    conditions.some(
+      condition =>
+        condition.attribute_key &&
+        !DELAYED_CONVERSATION_ATTRS.includes(condition.attribute_key)
+    )
+  ) {
+    return 'CONVERSATION_NON_STATUS';
+  }
+  return null;
+});
+
+const isDelaySupported = computed(() => delayRestrictionReason.value === null);
+
+const delayValue = ref(4);
+const delayUnit = ref('HOURS');
+
+const delayInMinutes = computed(() => {
+  const factor =
+    DELAY_UNITS.find(unit => unit.key === delayUnit.value)?.factor || 1;
+  return Math.round(Number(delayValue.value) * factor);
+});
+
+const executionDelayInvalid = computed(
+  () =>
+    isDelayed.value &&
+    (!Number.isFinite(delayInMinutes.value) ||
+      delayInMinutes.value < MIN_DELAY_MINUTES ||
+      delayInMinutes.value > MAX_DELAY_MINUTES)
+);
+
+// Hydrate the delay controls from a delay (minutes), using the largest clean unit. Passed in
+// by open() rather than read from `automation`, whose model prop only settles a tick later.
+const syncDelayFromDelay = delay => {
+  isDelayed.value = Boolean(delay);
+  if (!delay) {
+    delayValue.value = 4;
+    delayUnit.value = 'HOURS';
+    return;
+  }
+  const unit =
+    [...DELAY_UNITS].reverse().find(u => delay % u.factor === 0) ||
+    DELAY_UNITS[0];
+  delayUnit.value = unit.key;
+  delayValue.value = delay / unit.factor;
+};
+
+watch([isDelayed, delayInMinutes], () => {
+  if (!automation.value || !allowsDelayedExecution.value) return;
+  automation.value.execution_delay = isDelayed.value
+    ? delayInMinutes.value
+    : null;
+});
+
+// Turning on a delay narrows the condition options; reset only the conditions a delayed rule
+// can't use (e.g. a mutable attribute) to the event default. Actions and valid selections are kept.
+watch(isDelayed, delayed => {
+  if (!delayed || !automation.value) return;
+  if (!isDelaySupported.value) {
+    automation.value.conditions = getDefaultConditions(
+      automation.value.event_name
+    );
+  }
+});
+
 watch(
   () => automation.value,
   () => {
@@ -216,8 +320,9 @@ const syncCustomAttributeTypes = () => {
   });
 };
 
-const open = () => {
+const open = (executionDelay = null) => {
   resetValidation();
+  syncDelayFromDelay(executionDelay);
   dialogRef.value?.open();
 };
 
@@ -230,8 +335,13 @@ const emitSaveAutomation = () => {
   syncCustomAttributeTypes();
   const conditionsValid = isConditionsValid();
   errors.value = validateAutomation(automation.value);
+  if (allowsDelayedExecution.value && executionDelayInvalid.value) {
+    errors.value.execution_delay = true;
+  }
   if (Object.keys(errors.value).length === 0 && conditionsValid) {
     const payload = generateAutomationPayload(automation.value);
+    // The API rejects the param when the feature is off; existing values are kept server-side.
+    if (!allowsDelayedExecution.value) delete payload.execution_delay;
     emit('save', payload, props.mode);
   }
 };
@@ -266,6 +376,43 @@ defineExpose({ open, close });
         :error="errors.description ? $t('AUTOMATION.ADD.FORM.DESC.ERROR') : ''"
         :placeholder="$t('AUTOMATION.ADD.FORM.DESC.PLACEHOLDER')"
       />
+      <div v-if="allowsDelayedExecution" class="mb-6">
+        <div class="flex items-center justify-between gap-4">
+          <label class="mb-0" :class="{ error: errors.execution_delay }">
+            {{ $t('AUTOMATION.ADD.FORM.EXECUTE.LABEL') }}
+          </label>
+          <ToggleSwitch v-model="isDelayed" />
+        </div>
+        <div v-if="isDelayed" class="flex flex-wrap items-center gap-2 mt-2">
+          <span class="text-sm text-n-slate-11">
+            {{ $t('AUTOMATION.ADD.FORM.EXECUTE.AFTER_DELAY') }}
+          </span>
+          <input
+            v-model.number="delayValue"
+            type="number"
+            min="1"
+            class="!m-0 !w-24"
+          />
+          <select v-model="delayUnit" class="!m-0 !w-32">
+            <option
+              v-for="unit in DELAY_UNITS"
+              :key="unit.key"
+              :value="unit.key"
+            >
+              {{ $t(`AUTOMATION.ADD.FORM.EXECUTE.UNITS.${unit.key}`) }}
+            </option>
+          </select>
+        </div>
+        <span
+          v-if="isDelayed && executionDelayInvalid"
+          class="text-xs text-n-ruby-9"
+        >
+          {{ $t('AUTOMATION.ADD.FORM.EXECUTE.ERROR') }}
+        </span>
+        <p v-else-if="isDelayed" class="text-xs text-n-slate-11 pt-1 mb-0">
+          {{ $t('AUTOMATION.ADD.FORM.EXECUTE.HELP_TEXT') }}
+        </p>
+      </div>
       <div class="mb-6">
         <label :class="{ error: errors.event_name }">
           {{ $t('AUTOMATION.ADD.FORM.EVENT.LABEL') }}
