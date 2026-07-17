@@ -33,6 +33,14 @@ module Enterprise::Conversation
 
   private
 
+  def determine_conversation_status
+    super
+    return unless pending?
+
+    assistant = inbox.captain_assistant
+    self.status = :open if assistant.present? && !assistant.engages?(contact, self)
+  end
+
   def dispatch_captain_inference_event(event_name)
     dispatcher_dispatch(event_name)
   end
